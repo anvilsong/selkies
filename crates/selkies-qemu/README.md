@@ -55,6 +55,68 @@ header.
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
   device and `spice-vdagent` running inside the guest OS.
 
+## Virtual USB over native QEMU chardevs
+
+`selkies-qemu` implements SPICE `usbredir` directly in Rust and registers a Unix
+socket-pair descriptor with QEMU's standard `org.qemu.Display1.Chardev.Register`
+method. It needs no QEMU patch, USB proxy daemon, or intermediary protocol. The
+following stock QEMU devices are discovered automatically:
+
+- **Composite HID (`1D6B:0109`):** 1000 Hz NKRO keyboard, absolute tablet with
+  five buttons and vertical/horizontal wheels, and relative mouse with 16-bit
+  deltas. Input switches from D-Bus to USB after guest enumeration and returns
+  to D-Bus if USB polling stops, preserving pre-boot input.
+- **Sony DualShock 4 v2 (`054C:09CC`):** 64-byte input reports, feature reports,
+  and rumble output. The Selkies evdev socket `selkies_event1000.sock` supplies
+  controller state and receives native force-feedback records.
+- **UVC webcam (`1D6B:0107`):** UVC 1.0/1.1/1.5 probe/commit negotiation and
+  MJPEG bulk streaming, including Windows-compatible COM-segment padding and an
+  idle placeholder. The Selkies `selkies_webcam0.sock` shared-memory ring
+  supplies JPEG frames without decoding them in `selkies-qemu`.
+- Standalone **keyboard**, **tablet**, and **mouse** profiles use the same input
+  handoff.
+
+Add the devices to the same QEMU invocation as `-display dbus`:
+
+```sh
+-device qemu-xhci,id=xhci \
+-chardev dbus,id=usb_hid,name=org.qemu.usbredir \
+-device usb-redir,chardev=usb_hid,bus=xhci.0 \
+-chardev dbus,id=usb_gamepad,name=org.qemu.usbredir \
+-device usb-redir,chardev=usb_gamepad,bus=xhci.0 \
+-chardev dbus,id=usb_webcam,name=org.qemu.usbredir \
+-device usb-redir,chardev=usb_webcam,bus=xhci.0
+```
+
+Chardev IDs containing `hid`/`input`, `gamepad`/`ds4`/`pad`, or
+`webcam`/`cam`/`uvc` select their roles automatically (with corresponding
+keywords for standalone keyboard, tablet, and mouse). Remaining IDs receive the
+ordered fallback roles HID, gamepad, and webcam. Override discovery explicitly
+when needed:
+
+```sh
+selkies-qemu --qmp /run/user/$UID/qemu-qmp.sock \
+  --usbredir-map first=hid,second=ds4,third=uvc
+```
+
+`--usbredir-map` and `QEMU_USBREDIR_MAP` accept comma-separated `id=role`
+entries. Roles are `hid`, `gamepad`, `webcam`, `keyboard`, `tablet`, and `mouse`.
+`--no-usbredir` or `QEMU_NO_USBREDIR=true` disables all virtual USB devices.
+
+For a QEMU `chardev-socket` server instead of D-Bus registration, use
+`--usbredir-socket role=path[,role=path...]` or `QEMU_USBREDIR_SOCKET`:
+
+```sh
+-chardev socket,id=usb_hid,path=/run/user/$UID/qemu-usb-hid.sock,server=on,wait=off \
+-device usb-redir,chardev=usb_hid,bus=xhci.0
+```
+
+Then pass `--usbredir-socket hid=/run/user/$UID/qemu-usb-hid.sock`. Connections
+and descriptor registration retry cleanly until shutdown. Gamepad and webcam
+sources use `XDG_RUNTIME_DIR` (or `--runtime-dir`), falling back to `/tmp`.
+`--print-selkies-env` unlocks their Selkies dashboard controls and selects MJPEG
+only when those roles are detected or explicitly configured.
+
 ## Audio and microphone
 
 QEMU's standard D-Bus audio interface (`-audiodev dbus`) streams PCM directly
@@ -101,10 +163,11 @@ Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
 
 ## Pruning container-only Selkies UI (`--print-selkies-env`)
 
-Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
-host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
-scaling, and window-manager color schemes).
+Selkies' dashboard is designed for container desktops and includes host-direct
+features that do not automatically reach inside a VM. Gamepads and webcams are
+enabled only through the virtual USB roles above; host filesystem transfer,
+`proot-apps`, container CUPS printing, host DPI/CSS scaling, and window-manager
+color schemes remain disabled.
 
 `selkies-qemu --print-selkies-env` generates a ready-to-use `SELKIES_*`
 environment profile that disables and hides every non-functional menu section
@@ -120,13 +183,15 @@ without modifying the core Selkies server or web dashboard:
     PulseAudio/PipeWire-Pulse server answers `pactl info`.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
+  - Enables gamepad and MJPEG webcam controls only when their `usbredir` roles
+    are resolved from managed chardevs or explicit socket fallbacks.
   - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
     because `selkies-qemu` currently bridges UTF-8 text only.
 - **Static profile mode** (no transport flags): emits the same pruned profile
   from CLI flags alone (`--consoles`, `--audio-mode`, `--microphone`,
-  `--no-clipboard`, `--fixed-resolution`).
+  `--no-clipboard`, `--usbredir-socket`, `--fixed-resolution`).
 - **Fixed-resolution guests** (`--fixed-resolution WxH`): emits
   `SELKIES_MANUAL_RESOLUTION=true|locked`, `SELKIES_MANUAL_WIDTH=W`, and
   `SELKIES_MANUAL_HEIGHT=H`. This hides non-functional resolution pickers,

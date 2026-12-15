@@ -18,11 +18,13 @@
 
 pub mod audio;
 pub mod auth;
+pub mod chardev;
 pub mod clipboard;
 pub mod display;
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ use futures::StreamExt;
 use log::{debug, info, warn};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{Flags, Message, Type as MessageType};
 use zbus::{Connection, DynamicType, MessageStream, OwnedVariant};
@@ -41,6 +44,10 @@ use crate::keymap::{
     evdev_to_qemu, linux_button_to_qemu,
 };
 use crate::qmp;
+use crate::usbredir::{
+    self, UsbRedirGamepadHandle, UsbRedirInput, UsbRedirRumbleHandle, UsbRedirWebcamHandle,
+    UsbRole, UsbRoleHandles,
+};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
 use clipboard::ClipboardBridge;
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
@@ -87,6 +94,7 @@ pub struct QemuProbe {
     pub has_audio: bool,
     pub has_clipboard_interface: bool,
     pub vdagent: Option<qmp::VdagentStatus>,
+    pub usbredir_roles: Vec<UsbRole>,
 }
 
 /// Probes a running QEMU instance for graphic consoles, D-Bus audio, and clipboard support
@@ -100,6 +108,17 @@ pub async fn probe(
     transport: &Transport,
     wait_for_qemu: bool,
     max_consoles: u32,
+    shutdown: watch::Receiver<bool>,
+) -> Result<QemuProbe, String> {
+    probe_with_usbredir_map(transport, wait_for_qemu, max_consoles, &[], shutdown).await
+}
+
+/// Probes QEMU and resolves `usbredir` chardevs with explicit role overrides.
+pub async fn probe_with_usbredir_map(
+    transport: &Transport,
+    wait_for_qemu: bool,
+    max_consoles: u32,
+    usbredir_map: &[(String, UsbRole)],
     shutdown: watch::Receiver<bool>,
 ) -> Result<QemuProbe, String> {
     let (control, destination) =
@@ -131,12 +150,25 @@ pub async fn probe(
         Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
         _ => None,
     };
+    let chardevs = match chardev::discover_usbredir_chardevs(&control, destination.as_deref()).await
+    {
+        Ok(chardevs) => chardevs,
+        Err(error) => {
+            debug!(target: "usbredir", "QEMU usbredir discovery unavailable: {error}");
+            Vec::new()
+        }
+    };
+    let usbredir_roles = chardev::resolve_usbredir_roles(&chardevs, usbredir_map)
+        .into_iter()
+        .map(|(_, role)| role)
+        .collect();
     Ok(QemuProbe {
         vm,
         graphic_consoles,
         has_audio,
         has_clipboard_interface,
         vdagent,
+        usbredir_roles,
     })
 }
 
@@ -197,6 +229,56 @@ async fn connect_control_with_wait(
     }
 }
 
+enum UsbredirEndpoint {
+    Chardev(chardev::UsbredirChardev),
+    Socket(PathBuf),
+}
+
+struct UsbredirDevice {
+    endpoint: UsbredirEndpoint,
+    role: UsbRole,
+    handles: UsbRoleHandles,
+}
+
+#[derive(Default)]
+struct UsbredirState {
+    devices: Vec<UsbredirDevice>,
+    roles: Vec<UsbRole>,
+    input: Option<UsbRedirInput>,
+    gamepad: Option<(UsbRedirGamepadHandle, UsbRedirRumbleHandle)>,
+    webcam: Option<UsbRedirWebcamHandle>,
+}
+
+impl UsbredirState {
+    fn add(&mut self, endpoint: UsbredirEndpoint, role: UsbRole) {
+        let mut handles = UsbRoleHandles::for_role(role);
+        if !self.roles.contains(&role) {
+            self.roles.push(role);
+        }
+        if matches!(
+            role,
+            UsbRole::HidComposite | UsbRole::Keyboard | UsbRole::Tablet | UsbRole::Mouse
+        ) {
+            if let Some(existing) = &self.input {
+                handles.input = Some(existing.clone());
+            } else {
+                self.input.clone_from(&handles.input);
+            }
+        }
+        if self.gamepad.is_none() && role == UsbRole::Gamepad {
+            self.gamepad = handles.gamepad.clone().zip(handles.rumble.clone());
+        }
+        if self.webcam.is_none() && role == UsbRole::Webcam {
+            self.webcam.clone_from(&handles.webcam);
+        }
+        self.devices.push(UsbredirDevice {
+            endpoint,
+            role,
+            handles,
+        });
+    }
+}
+
 /// Live control, clipboard, and callback connections for one QEMU peer.
 pub struct QemuClient {
     control: Connection,
@@ -205,6 +287,7 @@ pub struct QemuClient {
     consoles: Vec<u32>,
     state: Arc<ConsoleState>,
     clipboard: Option<ClipboardBridge>,
+    usbredir: UsbredirState,
 }
 
 impl QemuClient {
@@ -378,6 +461,25 @@ impl QemuClient {
             }
         }
 
+        let mut usbredir = UsbredirState::default();
+        if config.usbredir {
+            let chardevs =
+                match chardev::discover_usbredir_chardevs(&control, destination.as_deref()).await {
+                    Ok(chardevs) => chardevs,
+                    Err(error) => {
+                        debug!(target: "usbredir", "QEMU usbredir discovery unavailable: {error}");
+                        Vec::new()
+                    }
+                };
+            for (chardev, role) in chardev::resolve_usbredir_roles(&chardevs, &config.usbredir_map)
+            {
+                usbredir.add(UsbredirEndpoint::Chardev(chardev), role);
+            }
+            for (role, path) in &config.usbredir_sockets {
+                usbredir.add(UsbredirEndpoint::Socket(path.clone()), *role);
+            }
+        }
+
         Ok(Self {
             control,
             destination,
@@ -385,7 +487,61 @@ impl QemuClient {
             consoles: attached_slots,
             state,
             clipboard,
+            usbredir,
         })
+    }
+
+    /// Active virtual USB roles in deterministic assignment order.
+    pub fn usbredir_roles(&self) -> &[UsbRole] {
+        &self.usbredir.roles
+    }
+
+    /// Spawns chardev bridges, socket fallbacks, and their Selkies source adapters.
+    pub fn start_usbredir(
+        &self,
+        config: &Config,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<JoinHandle<()>> {
+        let mut tasks = Vec::new();
+        for device in &self.usbredir.devices {
+            match &device.endpoint {
+                UsbredirEndpoint::Chardev(chardev) => {
+                    tasks.push(tokio::spawn(chardev::run_chardev_bridge(
+                        self.control.clone(),
+                        self.destination.clone(),
+                        chardev.clone(),
+                        device.role,
+                        device.handles.clone(),
+                        shutdown.clone(),
+                    )));
+                }
+                UsbredirEndpoint::Socket(path) => {
+                    tasks.push(tokio::spawn(usbredir::serve_socket_path(
+                        path.clone(),
+                        device.role,
+                        device.handles.clone(),
+                        shutdown.clone(),
+                    )));
+                }
+            }
+        }
+        if let Some((gamepad, rumble)) = &self.usbredir.gamepad {
+            tasks.push(tokio::spawn(usbredir::selkies_sources::run_gamepad_source(
+                0,
+                config.runtime_dir.clone(),
+                gamepad.clone(),
+                rumble.clone(),
+                shutdown.clone(),
+            )));
+        }
+        if let Some(webcam) = &self.usbredir.webcam {
+            tasks.push(tokio::spawn(usbredir::selkies_sources::run_webcam_source(
+                config.runtime_dir.clone(),
+                webcam.clone(),
+                shutdown,
+            )));
+        }
+        tasks
     }
 
     /// Logical console slots (`0`, `1`) that completed listener registration.
@@ -423,6 +579,7 @@ impl QemuClient {
             self.control.clone(),
             self.destination.clone(),
             Arc::clone(&self.state),
+            self.usbredir.input.clone(),
         );
         let mut signals = MessageStream::from(&self.control);
         let outcome = 'input: loop {
@@ -865,10 +1022,18 @@ struct InputDriver {
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
     requested_widths: [u32; 2],
+    usb_input: Option<UsbRedirInput>,
+    usb_was_active: bool,
+    usb_pointer_is_relative: bool,
 }
 
 impl InputDriver {
-    fn new(control: Connection, destination: Option<String>, state: Arc<ConsoleState>) -> Self {
+    fn new(
+        control: Connection,
+        destination: Option<String>,
+        state: Arc<ConsoleState>,
+        usb_input: Option<UsbRedirInput>,
+    ) -> Self {
         Self {
             control,
             destination,
@@ -879,6 +1044,9 @@ impl InputDriver {
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
             requested_widths: [0, 0],
+            usb_input,
+            usb_was_active: false,
+            usb_pointer_is_relative: false,
         }
     }
 
@@ -887,6 +1055,36 @@ impl InputDriver {
     }
 
     async fn handle(&mut self, event: InputEvent) -> Result<(), String> {
+        let is_pointer_or_key = matches!(
+            &event,
+            InputEvent::Key { .. }
+                | InputEvent::PointerAbsolute { .. }
+                | InputEvent::PointerRelative { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+        );
+        if is_pointer_or_key {
+            let usb_active = self
+                .usb_input
+                .as_ref()
+                .is_some_and(UsbRedirInput::is_connected);
+            if usb_active != self.usb_was_active {
+                if usb_active {
+                    self.release_dbus().await;
+                    info!(target: "input", "input handoff: D-Bus -> usbredir");
+                } else {
+                    if let Some(usb) = &self.usb_input {
+                        usb.release_all();
+                    }
+                    info!(target: "input", "input handoff: usbredir -> D-Bus");
+                }
+                self.usb_was_active = usb_active;
+            }
+            if usb_active {
+                self.handle_usb_event(event);
+                return Ok(());
+            }
+        }
         match event {
             InputEvent::Key {
                 console,
@@ -1057,6 +1255,85 @@ impl InputDriver {
         Ok(())
     }
 
+    fn handle_usb_event(&mut self, event: InputEvent) {
+        let Some(usb) = self.usb_input.clone() else {
+            return;
+        };
+        match event {
+            InputEvent::Key {
+                evdev_code,
+                pressed,
+                ..
+            } => usb.key(evdev_code, pressed),
+            InputEvent::PointerAbsolute {
+                console,
+                x,
+                y,
+                surface_width,
+                surface_height,
+                ..
+            } => {
+                self.usb_pointer_is_relative = false;
+                let (guest_width, guest_height) = self.state.size(console);
+                let ux = usb_absolute_coordinate(x, surface_width, guest_width);
+                let uy = usb_absolute_coordinate(y, surface_height, guest_height);
+                usb.tablet_move(ux, uy);
+            }
+            InputEvent::PointerRelative { console, dx, dy } => {
+                self.usb_pointer_is_relative = true;
+                self.send_usb_relative(&usb, console, dx, dy);
+            }
+            InputEvent::PointerButton {
+                linux_button,
+                pressed,
+                ..
+            } => {
+                if pressed {
+                    if self.usb_pointer_is_relative {
+                        usb.rel_button(linux_button, true);
+                    } else {
+                        usb.tablet_button(linux_button, true);
+                    }
+                } else {
+                    usb.tablet_button(linux_button, false);
+                    usb.rel_button(linux_button, false);
+                }
+            }
+            InputEvent::PointerAxis {
+                vertical,
+                horizontal,
+                ..
+            } => {
+                let vertical = clamp_i8(vertical);
+                let horizontal = clamp_i8(horizontal);
+                if self.usb_pointer_is_relative {
+                    usb.rel_wheel(vertical, horizontal);
+                } else {
+                    usb.tablet_wheel(vertical, horizontal);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn send_usb_relative(&mut self, usb: &UsbRedirInput, console: u32, dx: f64, dy: f64) {
+        let Some(slot) = console_slot(console) else {
+            return;
+        };
+        self.relative_remainder[slot].0 += dx;
+        self.relative_remainder[slot].1 += dy;
+        let dx = finite_i32(self.relative_remainder[slot].0);
+        let dy = finite_i32(self.relative_remainder[slot].1);
+        self.relative_remainder[slot].0 -= f64::from(dx);
+        self.relative_remainder[slot].1 -= f64::from(dy);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let dx = i16::try_from(dx).unwrap_or(if dx < 0 { i16::MIN } else { i16::MAX });
+        let dy = i16::try_from(dy).unwrap_or(if dy < 0 { i16::MIN } else { i16::MAX });
+        usb.rel_move(dx, dy);
+    }
+
     async fn send_relative(&mut self, console: u32, dx: f64, dy: f64) -> Result<(), String> {
         let Some(slot) = console_slot(console) else {
             return Ok(());
@@ -1186,6 +1463,13 @@ impl InputDriver {
     }
 
     async fn release_all(&mut self) {
+        self.release_dbus().await;
+        if let Some(usb) = &self.usb_input {
+            usb.release_all();
+        }
+    }
+
+    async fn release_dbus(&mut self) {
         self.last_surface_pointer = [None, None];
         let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
         let buttons: Vec<(u32, u32)> = self
@@ -1228,6 +1512,28 @@ fn keyboard_console(state: &ConsoleState, focused: u32) -> u32 {
 
 fn console_slot(console: u32) -> Option<usize> {
     usize::try_from(console).ok().filter(|slot| *slot < 2)
+}
+
+fn usb_absolute_coordinate(value: f64, surface_extent: u32, guest_extent: u32) -> u16 {
+    let extent = if surface_extent == 0 {
+        guest_extent
+    } else {
+        surface_extent
+    };
+    let scaled = if extent == 0 {
+        finite_u32(value)
+    } else if value.is_nan() || value <= 0.0 {
+        0
+    } else if value >= f64::from(extent) {
+        32_767
+    } else {
+        finite_u32(value * 32_767.0 / f64::from(extent))
+    };
+    u16::try_from(scaled.min(32_767)).unwrap_or(u16::MAX)
+}
+
+fn clamp_i8(value: i32) -> i8 {
+    i8::try_from(value).unwrap_or(if value < 0 { i8::MIN } else { i8::MAX })
 }
 
 fn finite_u32(value: f64) -> u32 {

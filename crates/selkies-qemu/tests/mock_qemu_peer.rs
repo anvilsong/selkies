@@ -27,10 +27,10 @@ use selkies_qemu::event::{
     DisplayReceiver, InputEvent, PIXMAN_X8R8G8B8, TouchKind, display_channel,
 };
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex, OnceCell, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinHandle;
 use zbus::connection::Builder;
-use zbus::{Connection, Guid};
+use zbus::{Connection, Guid, OwnedObjectPath, OwnedVariant};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const AUDIO_OUT_PATH: &str = "/org/qemu/Display1/AudioOutListener";
@@ -88,6 +88,8 @@ struct MockState {
     observed_tx: mpsc::UnboundedSender<Observed>,
     observed_rx: Mutex<mpsc::UnboundedReceiver<Observed>>,
     guest_clipboard: Mutex<String>,
+    usbredir_streams: Mutex<Vec<UnixStream>>,
+    usbredir_notify: Notify,
 }
 
 impl MockState {
@@ -99,6 +101,8 @@ impl MockState {
             observed_tx,
             observed_rx: Mutex::new(observed_rx),
             guest_clipboard: Mutex::new(String::new()),
+            usbredir_streams: Mutex::new(Vec::new()),
+            usbredir_notify: Notify::new(),
         })
     }
 
@@ -116,6 +120,12 @@ impl MockState {
             .send(Observed::Registered(key))
             .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
         Ok(())
+    }
+
+    async fn accept_usbredir(&self, fd: zbus::OwnedFd) {
+        let stream = UnixStream::from(OwnedFd::from(fd));
+        self.usbredir_streams.lock().await.push(stream);
+        self.usbredir_notify.notify_one();
     }
 
     async fn listener(&self, key: &str) -> Connection {
@@ -396,10 +406,65 @@ impl MockClipboard {
     }
 }
 
+type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+
+struct ObjectManager;
+
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl ObjectManager {
+    #[zbus(name = "GetManagedObjects")]
+    fn get_managed_objects(&self) -> ManagedObjects {
+        let properties = HashMap::from([
+            (
+                "Name".to_owned(),
+                OwnedVariant::try_from(zbus::Variant::from("org.qemu.usbredir")).unwrap(),
+            ),
+            ("FEOpened".to_owned(), OwnedVariant::from(true)),
+            (
+                "Owner".to_owned(),
+                OwnedVariant::try_from(zbus::Variant::from("usb-redir")).unwrap(),
+            ),
+        ]);
+        let interfaces = HashMap::from([("org.qemu.Display1.Chardev".to_owned(), properties)]);
+        HashMap::from([(
+            OwnedObjectPath::try_from("/org/qemu/Display1/Chardev_usb_hid").unwrap(),
+            interfaces,
+        )])
+    }
+}
+
+struct UsbredirChardev {
+    state: Arc<MockState>,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Chardev")]
+impl UsbredirChardev {
+    #[zbus(name = "Register")]
+    async fn register(&self, fd: zbus::OwnedFd) {
+        self.state.accept_usbredir(fd).await;
+    }
+
+    #[zbus(property, name = "Name")]
+    fn name(&self) -> &str {
+        "org.qemu.usbredir"
+    }
+
+    #[zbus(property, name = "FEOpened")]
+    fn fe_opened(&self) -> bool {
+        true
+    }
+
+    #[zbus(property, name = "Owner")]
+    fn owner(&self) -> &str {
+        "usb-redir"
+    }
+}
+
 struct PeerOptions {
     consoles: Vec<(u32, &'static str, bool)>,
     with_audio: bool,
     with_clipboard: bool,
+    with_usbredir: bool,
 }
 
 struct MockPeer {
@@ -420,6 +485,7 @@ impl MockPeer {
             consoles: specs,
             with_audio: true,
             with_clipboard: true,
+            with_usbredir: false,
         })
     }
 
@@ -455,6 +521,16 @@ impl MockPeer {
                         state: Arc::clone(&server_state),
                     },
                 );
+            }
+            if options.with_usbredir {
+                builder = builder
+                    .serve_at("/org/qemu/Display1", ObjectManager)
+                    .serve_at(
+                        "/org/qemu/Display1/Chardev_usb_hid",
+                        UsbredirChardev {
+                            state: Arc::clone(&server_state),
+                        },
+                    );
             }
             for (console, kind, absolute) in options.consoles {
                 let path = console_path(console);
@@ -507,6 +583,16 @@ impl MockPeer {
 
     async fn listener(&self, console: u32) -> Connection {
         self.state.listener(&format!("display:{console}")).await
+    }
+
+    async fn next_usbredir_stream(&self) -> UnixStream {
+        loop {
+            let notified = self.state.usbredir_notify.notified();
+            if let Some(stream) = self.state.usbredir_streams.lock().await.pop() {
+                return stream;
+            }
+            notified.await;
+        }
     }
 
     async fn next_input(&self) -> Observed {
@@ -1190,6 +1276,7 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             ],
             with_audio: false,
             with_clipboard: false,
+            with_usbredir: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -1468,4 +1555,189 @@ async fn invalid_shared_map_is_rejected_and_inline_fallback_works() {
     })
     .await
     .expect("invalid-map peer test timed out");
+}
+
+async fn read_usb_packet(stream: &mut tokio::net::UnixStream, ids64: bool) -> (u32, u64, Vec<u8>) {
+    use selkies_qemu::usbredir::protocol::{
+        HEADER_LEN_32BIT_IDS, HEADER_LEN_64BIT_IDS, decode_header,
+    };
+    use tokio::io::AsyncReadExt;
+
+    let header_len = if ids64 {
+        HEADER_LEN_64BIT_IDS
+    } else {
+        HEADER_LEN_32BIT_IDS
+    };
+    let mut header = vec![0u8; header_len];
+    stream.read_exact(&mut header).await.unwrap();
+    let (packet_type, length, id) = decode_header(&header, ids64).unwrap();
+    let mut payload = vec![0u8; length as usize];
+    stream.read_exact(&mut payload).await.unwrap();
+    (packet_type, id, payload)
+}
+
+async fn next_key(peer: &MockPeer) -> (u32, bool) {
+    loop {
+        if let Observed::Key { key, pressed, .. } = peer.next_input().await {
+            return (key, pressed);
+        }
+    }
+}
+
+fn usbredir_peer() -> MockPeer {
+    MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: false,
+        with_usbredir: true,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_reports_usbredir_roles_from_managed_objects() {
+    use selkies_qemu::config::Transport;
+    use selkies_qemu::usbredir::UsbRole;
+
+    let peer = usbredir_peer();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let probe = tokio::time::timeout(
+        TEST_TIMEOUT,
+        selkies_qemu::dbus::probe(
+            &Transport::P2p {
+                addr: peer.address.clone(),
+            },
+            false,
+            1,
+            shutdown_rx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(probe.usbredir_roles, vec![UsbRole::HidComposite]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chardev_fd_carries_usbredir_and_input_hands_off_in_both_directions() {
+    use selkies_qemu::usbredir::UsbRole;
+    use selkies_qemu::usbredir::protocol::{
+        HOST_CAPS, PKT_CONFIGURATION_STATUS, PKT_DEVICE_CONNECT, PKT_EP_INFO, PKT_HELLO,
+        PKT_INTERFACE_INFO, PKT_INTERRUPT_PACKET, PKT_INTERRUPT_RECEIVING_STATUS,
+        PKT_SET_CONFIGURATION, PKT_START_INTERRUPT_RECEIVING, PKT_STOP_INTERRUPT_RECEIVING,
+        encode_hello, encode_packet,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = usbredir_peer();
+        let (display_sender, _display_receiver) = display_channel();
+        let (input_sender, input_receiver) = mpsc::channel(16);
+        let (shutdown_sender, shutdown_rx) = watch::channel(false);
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 1, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+                None,
+                shutdown_rx.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(client.usbredir_roles(), &[UsbRole::HidComposite]);
+        let input_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let shutdown = shutdown_rx.clone();
+            async move { client.run_input(input_receiver, None, shutdown).await }
+        });
+        let usb_tasks = client.start_usbredir(
+            &config(&peer, 1, AudioMode::Off, false),
+            shutdown_rx.clone(),
+        );
+
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert!(next_key(&peer).await.1);
+
+        let registered = peer.next_usbredir_stream().await;
+        registered.set_nonblocking(true).unwrap();
+        let mut usb = tokio::net::UnixStream::from_std(registered).unwrap();
+        assert_eq!(read_usb_packet(&mut usb, false).await.0, PKT_HELLO);
+        usb.write_all(&encode_hello("mock-qemu", HOST_CAPS))
+            .await
+            .unwrap();
+        for expected in [PKT_INTERFACE_INFO, PKT_EP_INFO, PKT_DEVICE_CONNECT] {
+            assert_eq!(read_usb_packet(&mut usb, true).await.0, expected);
+        }
+        usb.write_all(&encode_packet(PKT_SET_CONFIGURATION, 1, &[1], true))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_usb_packet(&mut usb, true).await.0,
+            PKT_CONFIGURATION_STATUS
+        );
+        usb.write_all(&encode_packet(
+            PKT_START_INTERRUPT_RECEIVING,
+            2,
+            &[0x81],
+            true,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            read_usb_packet(&mut usb, true).await.0,
+            PKT_INTERRUPT_RECEIVING_STATUS
+        );
+
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert!(!next_key(&peer).await.1);
+        let (packet_type, _, payload) = read_usb_packet(&mut usb, true).await;
+        assert_eq!(packet_type, PKT_INTERRUPT_PACKET);
+        assert_eq!(payload[0], 0x81);
+        assert_eq!(payload[4 + 2], 0x04);
+
+        usb.write_all(&encode_packet(
+            PKT_STOP_INTERRUPT_RECEIVING,
+            3,
+            &[0x81],
+            true,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            read_usb_packet(&mut usb, true).await.0,
+            PKT_INTERRUPT_RECEIVING_STATUS
+        );
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        assert!(!next_key(&peer).await.1);
+
+        shutdown_sender.send(true).unwrap();
+        input_task.await.unwrap().unwrap();
+        for task in usb_tasks {
+            task.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }

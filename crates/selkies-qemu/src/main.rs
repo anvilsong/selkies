@@ -132,6 +132,15 @@ async fn run(mut config: Config) -> Result<(), String> {
         client.has_clipboard()
     );
 
+    if !client.usbredir_roles().is_empty() {
+        info!(
+            target: "main",
+            "usbredir roles active: {:?}",
+            client.usbredir_roles()
+        );
+    }
+    let usbredir_tasks = client.start_usbredir(&config, shutdown_receiver.clone());
+
     let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
         let shutdown = shutdown_receiver.clone();
@@ -170,6 +179,7 @@ async fn run(mut config: Config) -> Result<(), String> {
         wayland: Some(wayland_task),
         input: Some(input_task),
         microphone: microphone_task,
+        usbredir: usbredir_tasks,
     };
     let outcome = tokio::select! {
         result = tasks.wayland.as_mut().expect("wayland task active") => {
@@ -193,6 +203,7 @@ struct Tasks {
     wayland: Option<JoinHandle<Result<(), String>>>,
     input: Option<JoinHandle<Result<(), String>>>,
     microphone: Option<JoinHandle<()>>,
+    usbredir: Vec<JoinHandle<()>>,
 }
 
 impl Tasks {
@@ -210,6 +221,15 @@ impl Tasks {
         {
             microphone.abort();
             let _ = microphone.await;
+        }
+        for task in &mut self.usbredir {
+            if tokio::time::timeout(Duration::from_secs(2), &mut *task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }

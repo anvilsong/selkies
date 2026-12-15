@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::profile::{EnvFormat, ProfileRequest};
+use crate::usbredir::UsbRole;
 
 /// Default D-Bus well-known name QEMU acquires on a message bus.
 pub const DEFAULT_DBUS_DESTINATION: &str = "org.qemu";
@@ -42,6 +43,9 @@ Options:
   --no-clipboard            Disable QEMU D-Bus clipboard bridging
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
+  --no-usbredir             Disable virtual USB devices (QEMU_NO_USBREDIR)
+  --usbredir-map MAP        Chardev id=role overrides, comma-separated (QEMU_USBREDIR_MAP)
+  --usbredir-socket SPECS   Fallback role=path sockets, comma-separated (QEMU_USBREDIR_SOCKET)
   --print-selkies-env       Print SELKIES_* env vars tailored to this VM and exit
   --env-format FORMAT       shell or dotenv for --print-selkies-env [shell]
   --fixed-resolution WxH    Lock Selkies manual resolution in --print-selkies-env
@@ -123,6 +127,9 @@ pub struct Config {
     pub clipboard: bool,
     pub dmabuf: bool,
     pub shared_map: bool,
+    pub usbredir: bool,
+    pub usbredir_map: Vec<(String, UsbRole)>,
+    pub usbredir_sockets: Vec<(UsbRole, PathBuf)>,
     pub log_level: String,
 }
 
@@ -166,6 +173,11 @@ impl Config {
         let mut dmabuf = !parse_bool(env("QEMU_DBUS_NO_DMABUF").as_deref().unwrap_or("false"))?;
         let mut shared_map =
             !parse_bool(env("QEMU_DBUS_NO_SHARED_MAP").as_deref().unwrap_or("false"))?;
+        let mut usbredir = !parse_bool(env("QEMU_NO_USBREDIR").as_deref().unwrap_or("false"))?;
+        let mut usbredir_map =
+            parse_usbredir_map(env("QEMU_USBREDIR_MAP").as_deref().unwrap_or(""))?;
+        let mut usbredir_sockets =
+            parse_usbredir_sockets(env("QEMU_USBREDIR_SOCKET").as_deref().unwrap_or(""))?;
         let mut print_selkies_env = false;
         let mut env_format = EnvFormat::Shell;
         let mut fixed_resolution: Option<(u32, u32)> = None;
@@ -224,6 +236,9 @@ impl Config {
                 "no-clipboard" => clipboard = !parse_optional_bool(inline.as_deref())?,
                 "no-dmabuf" => dmabuf = !parse_optional_bool(inline.as_deref())?,
                 "no-shm" => shared_map = !parse_optional_bool(inline.as_deref())?,
+                "no-usbredir" => usbredir = !parse_optional_bool(inline.as_deref())?,
+                "usbredir-map" => usbredir_map = parse_usbredir_map(&value(name)?)?,
+                "usbredir-socket" => usbredir_sockets = parse_usbredir_sockets(&value(name)?)?,
                 "print-selkies-env" => print_selkies_env = parse_optional_bool(inline.as_deref())?,
                 "env-format" => env_format = EnvFormat::parse(&value(name)?)?,
                 "fixed-resolution" => fixed_resolution = Some(parse_resolution(&value(name)?)?),
@@ -280,6 +295,9 @@ impl Config {
                 microphone,
                 pulse_server,
                 clipboard,
+                usbredir,
+                usbredir_map,
+                usbredir_sockets,
                 fixed_resolution,
                 format: env_format,
                 log_level,
@@ -311,6 +329,9 @@ impl Config {
             clipboard,
             dmabuf,
             shared_map,
+            usbredir,
+            usbredir_map,
+            usbredir_sockets,
             log_level,
         };
         config.validate()?;
@@ -384,6 +405,67 @@ fn parse_resolution(raw: &str) -> Result<(u32, u32), String> {
         ));
     }
     Ok((width, height))
+}
+
+fn parse_usbredir_map(raw: &str) -> Result<Vec<(String, UsbRole)>, String> {
+    if !raw.trim().is_empty() && raw.split(',').any(|entry| entry.trim().is_empty()) {
+        return Err(format!("empty entry in usbredir map {raw:?}"));
+    }
+    let mut map = Vec::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (id, role) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("usbredir map entry {entry:?} must be id=role"))?;
+        let id = id.trim();
+        if id.is_empty() || id.contains('\0') {
+            return Err(format!("usbredir chardev id in {entry:?} is invalid"));
+        }
+        if map.iter().any(|(existing, _)| existing == id) {
+            return Err(format!("usbredir chardev {id:?} is mapped twice"));
+        }
+        map.push((id.to_owned(), UsbRole::parse(role)?));
+    }
+    Ok(map)
+}
+
+fn parse_usbredir_sockets(raw: &str) -> Result<Vec<(UsbRole, PathBuf)>, String> {
+    if !raw.trim().is_empty() && raw.split(',').any(|entry| entry.trim().is_empty()) {
+        return Err(format!("empty entry in usbredir socket list {raw:?}"));
+    }
+    let mut sockets = Vec::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (role, path) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("usbredir socket entry {entry:?} must be role=path"))?;
+        let role = UsbRole::parse(role)?;
+        let path = path.trim();
+        if path.is_empty() || path.contains('\0') {
+            return Err(format!("usbredir socket path in {entry:?} is invalid"));
+        }
+        if sockets.iter().any(|(existing, _)| *existing == role) {
+            return Err(format!(
+                "usbredir role {} is configured on more than one socket",
+                role.as_str()
+            ));
+        }
+        let path = PathBuf::from(path);
+        if sockets.iter().any(|(_, existing)| *existing == path) {
+            return Err(format!(
+                "usbredir socket {} is listed twice",
+                path.display()
+            ));
+        }
+        sockets.push((role, path));
+    }
+    Ok(sockets)
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -578,6 +660,78 @@ mod tests {
         assert!(!req.clipboard);
         assert_eq!(req.fixed_resolution, Some((1920, 1080)));
         assert_eq!(req.format, EnvFormat::Dotenv);
+    }
+
+    #[test]
+    fn usbredir_options_parse_and_cli_overrides_environment() {
+        let env = environment(&[
+            ("QEMU_DBUS_ADDR", "unix:path=/qemu"),
+            ("QEMU_USBREDIR_MAP", "env_pad=ds4,env_cam=uvc"),
+            ("QEMU_USBREDIR_SOCKET", "gamepad=/run/env-pad.sock"),
+        ]);
+        let Action::Run(config) = Config::parse(
+            [
+                "--usbredir-map",
+                "usb_a=kbd,usb_b=hid",
+                "--usbredir-socket",
+                "webcam=/run/cam.sock",
+            ],
+            env,
+        )
+        .unwrap() else {
+            panic!("expected runnable configuration");
+        };
+        assert!(config.usbredir);
+        assert_eq!(
+            config.usbredir_map,
+            vec![
+                ("usb_a".to_owned(), UsbRole::Keyboard),
+                ("usb_b".to_owned(), UsbRole::HidComposite),
+            ]
+        );
+        assert_eq!(
+            config.usbredir_sockets,
+            vec![(UsbRole::Webcam, PathBuf::from("/run/cam.sock"))]
+        );
+
+        let env = environment(&[
+            ("QEMU_DBUS_ADDR", "unix:path=/qemu"),
+            ("QEMU_NO_USBREDIR", "true"),
+            ("QEMU_USBREDIR_MAP", "env_pad=ds4"),
+            ("QEMU_USBREDIR_SOCKET", "gamepad=/run/env-pad.sock"),
+        ]);
+        let Action::Run(config) = Config::parse(["--no-usbredir=false"], env).unwrap() else {
+            panic!("expected runnable configuration");
+        };
+        assert!(config.usbredir);
+        assert_eq!(config.usbredir_map[0].1, UsbRole::Gamepad);
+        assert_eq!(config.usbredir_sockets[0].0, UsbRole::Gamepad);
+
+        let env = environment(&[
+            ("QEMU_DBUS_ADDR", "unix:path=/qemu"),
+            ("QEMU_NO_USBREDIR", "1"),
+        ]);
+        let Action::Run(config) = Config::parse(std::iter::empty::<&str>(), env).unwrap() else {
+            panic!("expected runnable configuration");
+        };
+        assert!(!config.usbredir);
+    }
+
+    #[test]
+    fn malformed_usbredir_entries_are_rejected() {
+        let none = |_: &str| None::<String>;
+        for args in [
+            vec!["--usbredir-map", "missing-role"],
+            vec!["--usbredir-map", "id=unknown"],
+            vec!["--usbredir-map", "id=ds4,id=hid"],
+            vec!["--usbredir-map", "id=ds4,"],
+            vec!["--usbredir-socket", "gamepad="],
+            vec!["--usbredir-socket", "ds4=/a,gamepad=/b"],
+        ] {
+            let mut full = vec!["--dbus-addr", "unix:path=/qemu"];
+            full.extend(args);
+            assert!(Config::parse(full, none).is_err());
+        }
     }
 
     #[test]

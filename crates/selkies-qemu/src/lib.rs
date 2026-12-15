@@ -10,8 +10,9 @@
 //! [`dbus`] owns the D-Bus connection to QEMU (over a message bus, a QMP `add_client` socket pair,
 //! an inherited descriptor, or a direct P2P address) and the listener connections QEMU calls back
 //! over. [`wayland`] presents those events as ordinary xdg-toplevel surfaces and returns seat
-//! input, clipboard, and configure sizes. The binary joins those halves without supervising QEMU
-//! or the Selkies server.
+//! input, clipboard, and configure sizes. [`usbredir`] adds virtual HID, DualShock 4, and UVC
+//! devices over native QEMU chardevs. The binary joins those halves without supervising QEMU or
+//! the Selkies server.
 
 pub mod config;
 pub mod dbus;
@@ -20,4 +21,5 @@ pub mod keymap;
 pub mod log;
 pub mod profile;
 pub mod qmp;
+pub mod usbredir;
 pub mod wayland;

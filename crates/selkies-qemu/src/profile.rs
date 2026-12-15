@@ -7,14 +7,15 @@
 
 //! QEMU capability detection and Selkies server environment profile generation.
 //!
-//! Container-desktop features that cannot reach inside a virtual machine (gamepads, webcam,
-//! host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
-//! scaling, and window-manager color schemes) are disabled and hidden from the Selkies dashboard
-//! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, and
-//! UTF-8 clipboard via `qemu-vdagent`) are enabled only when configured and, in live probe mode,
-//! detected on the target QEMU instance and session audio server.
+//! Container-desktop features that cannot reach inside a virtual machine (host file transfers,
+//! portal file dialogs, `proot-apps`, container printing, host DPI/CSS scaling, and window-manager
+//! color schemes) are disabled and hidden from the Selkies dashboard by default. Optional VM
+//! capabilities (second monitor, audio playback, microphone capture, UTF-8 clipboard via
+//! `qemu-vdagent`, and gamepad/webcam `usbredir` roles) are enabled only when configured and, in
+//! live probe mode, detected on the target QEMU instance and session audio server.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use tokio::time::timeout;
 use crate::config::{AudioMode, Transport};
 use crate::dbus;
 use crate::qmp::VdagentStatus;
+use crate::usbredir::UsbRole;
 
 const PULSE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -64,6 +66,9 @@ pub struct ProfileRequest {
     pub microphone: bool,
     pub pulse_server: Option<String>,
     pub clipboard: bool,
+    pub usbredir: bool,
+    pub usbredir_map: Vec<(String, UsbRole)>,
+    pub usbredir_sockets: Vec<(UsbRole, PathBuf)>,
     pub fixed_resolution: Option<(u32, u32)>,
     pub format: EnvFormat,
     pub log_level: String,
@@ -76,6 +81,8 @@ pub struct DetectedCapabilities {
     pub audio_out: bool,
     pub audio_in: bool,
     pub clipboard: bool,
+    pub gamepad: bool,
+    pub webcam: bool,
     pub fixed_resolution: Option<(u32, u32)>,
 }
 
@@ -96,11 +103,20 @@ pub async fn resolve_capabilities(
             audio_out,
             audio_in: audio_out && request.microphone,
             clipboard: request.clipboard,
+            gamepad: request.usbredir && socket_has_role(request, UsbRole::Gamepad),
+            webcam: request.usbredir && socket_has_role(request, UsbRole::Webcam),
             fixed_resolution: request.fixed_resolution,
         });
     };
 
-    let probe = dbus::probe(transport, request.wait_for_qemu, request.consoles, shutdown).await?;
+    let probe = dbus::probe_with_usbredir_map(
+        transport,
+        request.wait_for_qemu,
+        request.consoles,
+        &request.usbredir_map,
+        shutdown,
+    )
+    .await?;
 
     let pulse_ok = if request.audio_mode == AudioMode::Pulse && probe.has_audio {
         let reachable = pulse_server_reachable(request.pulse_server.as_deref()).await;
@@ -145,14 +161,23 @@ pub async fn resolve_capabilities(
         }
     };
 
+    let gamepad = request.usbredir
+        && (probe.usbredir_roles.contains(&UsbRole::Gamepad)
+            || socket_has_role(request, UsbRole::Gamepad));
+    let webcam = request.usbredir
+        && (probe.usbredir_roles.contains(&UsbRole::Webcam)
+            || socket_has_role(request, UsbRole::Webcam));
+
     info!(
         target: "qemu",
-        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}",
+        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, gamepad={}, webcam={}",
         probe.vm.name,
         probe.graphic_consoles,
         audio_out,
         audio_in,
-        clipboard
+        clipboard,
+        gamepad,
+        webcam
     );
 
     Ok(DetectedCapabilities {
@@ -160,8 +185,17 @@ pub async fn resolve_capabilities(
         audio_out,
         audio_in,
         clipboard,
+        gamepad,
+        webcam,
         fixed_resolution: request.fixed_resolution,
     })
+}
+
+fn socket_has_role(request: &ProfileRequest, role: UsbRole) -> bool {
+    request
+        .usbredir_sockets
+        .iter()
+        .any(|(candidate, _)| *candidate == role)
 }
 
 /// Checks whether a PulseAudio or PipeWire-Pulse server responds to `pactl info` within a short
@@ -187,13 +221,9 @@ async fn pulse_server_reachable(pulse_server: Option<&str>) -> bool {
 pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, String)> {
     let mut pairs: Vec<(&'static str, String)> = vec![
         // Container-only capabilities unreachable from inside a VM.
-        ("SELKIES_GAMEPAD_ENABLED", "false|locked".to_owned()),
-        ("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER2", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER3", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER4", "false".to_owned()),
-        ("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()),
-        ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()),
         ("SELKIES_FILE_TRANSFERS", "none".to_owned()),
         ("SELKIES_FILE_DIALOGS", "false".to_owned()),
         ("SELKIES_UI_SIDEBAR_SHOW_FILES", "false".to_owned()),
@@ -213,6 +243,22 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
             },
         ),
     ];
+
+    if caps.gamepad {
+        pairs.push(("SELKIES_GAMEPAD_ENABLED", "true".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "true".to_owned()));
+    } else {
+        pairs.push(("SELKIES_GAMEPAD_ENABLED", "false|locked".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS", "false".to_owned()));
+    }
+    if caps.webcam {
+        pairs.push(("SELKIES_WEBCAM_ENABLED", "true".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "true".to_owned()));
+        pairs.push(("SELKIES_WEBCAM_PIXEL_FORMAT", "MJPEG".to_owned()));
+    } else {
+        pairs.push(("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()));
+    }
 
     if caps.audio_out {
         pairs.push(("SELKIES_AUDIO_ENABLED", "true".to_owned()));
@@ -268,6 +314,7 @@ pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Action;
 
     #[test]
     fn minimal_vm_profile_prunes_all_nonfunctional_controls() {
@@ -276,6 +323,8 @@ mod tests {
             audio_out: false,
             audio_in: false,
             clipboard: false,
+            gamepad: false,
+            webcam: false,
             fixed_resolution: None,
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
@@ -307,6 +356,61 @@ mod tests {
         assert!(!rendered.contains("SELKIES_MANUAL_RESOLUTION"));
     }
 
+    #[tokio::test]
+    async fn print_env_unlocks_only_explicitly_detected_usb_sources() {
+        let none = |_: &str| None::<String>;
+        let Action::PrintSelkiesEnv(request) = crate::config::Config::parse(
+            [
+                "--print-selkies-env",
+                "--env-format",
+                "dotenv",
+                "--audio-mode",
+                "off",
+                "--usbredir-socket",
+                "gamepad=/run/pad.sock,webcam=/run/cam.sock",
+            ],
+            none,
+        )
+        .unwrap() else {
+            panic!("expected PrintSelkiesEnv action");
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let caps = resolve_capabilities(&request, shutdown_rx).await.unwrap();
+        assert!(caps.gamepad);
+        assert!(caps.webcam);
+        let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
+        for expected in [
+            "SELKIES_GAMEPAD_ENABLED=true",
+            "SELKIES_UI_SIDEBAR_SHOW_GAMEPADS=true",
+            "SELKIES_WEBCAM_ENABLED=true",
+            "SELKIES_UI_SIDEBAR_SHOW_WEBCAM=true",
+            "SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG",
+        ] {
+            assert!(rendered.lines().any(|line| line == expected));
+        }
+
+        let none = |_: &str| None::<String>;
+        let Action::PrintSelkiesEnv(disabled) = crate::config::Config::parse(
+            [
+                "--print-selkies-env",
+                "--no-usbredir",
+                "--usbredir-socket",
+                "gamepad=/run/pad.sock,webcam=/run/cam.sock",
+            ],
+            none,
+        )
+        .unwrap() else {
+            panic!("expected PrintSelkiesEnv action");
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let caps = resolve_capabilities(&disabled, shutdown_rx).await.unwrap();
+        assert!(!caps.gamepad);
+        assert!(!caps.webcam);
+        let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
+        assert!(rendered.contains("SELKIES_GAMEPAD_ENABLED=false|locked"));
+        assert!(rendered.contains("SELKIES_WEBCAM_ENABLED=false|locked"));
+    }
+
     #[test]
     fn full_vm_profile_enables_detected_audio_clipboard_dual_head_and_fixed_res() {
         let caps = DetectedCapabilities {
@@ -314,6 +418,8 @@ mod tests {
             audio_out: true,
             audio_in: true,
             clipboard: true,
+            gamepad: false,
+            webcam: false,
             fixed_resolution: Some((1920, 1080)),
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Shell);
